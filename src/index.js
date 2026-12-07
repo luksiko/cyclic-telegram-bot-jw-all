@@ -1,42 +1,51 @@
 process.env.NTBA_FIX_319 = 1;
+
+require('dotenv').config();
+const http = require('http');
 const config = require('./config.json');
 const { fetchFeed } = require("./services");
-const { promisify } = require('util');
-const {CronJob}  = require('cron');
-const setTimeoutPromise = promisify(setTimeout);
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+const startStatusMonitor = (port) => {
+    return http.createServer((req, res) => {
+        res.writeHead(200);
+        res.end('ok');
+    }).listen(port);
+};
 
-// Объявляем асинхронную функцию для выполнения перебора
 async function processLanguages() {
-    for (const languageKey in config.source.languages) {
-        if (config.source.languages.hasOwnProperty(languageKey)) {
-            let current_language = config.source.languages[languageKey];
-            
-            try {
-             await fetchFeed(config, current_language, languageKey).then(() => {})
-                // Здесь вы можете обработать response, если это необходимо
-            } catch (error) {
-                console.error(`Error for language ${languageKey}:`, error);
-                process.exit(1);
-            }
+    const languages = Object.entries(config.source.languages);
+    const errors = [];
+
+    for (const [index, [languageKey, currentLanguage]] of languages.entries()) {
+        try {
+            await fetchFeed(config, currentLanguage, languageKey);
+        } catch (error) {
+            console.error(`Failed to process language "${languageKey}":`, error);
+            errors.push(error);
+        }
+
+        const delayBetweenLanguages = Number(config.source.send_interval || 0);
+        if (index < languages.length - 1 && delayBetweenLanguages > 0) {
+            await sleep(delayBetweenLanguages);
         }
     }
-    
+
+    if (errors.length === languages.length && languages.length > 0) {
+        throw errors[0];
+    }
 }
 
-// Вызываем асинхронную функцию
-(async () => {
-    await processLanguages();
-    await setTimeoutPromise(config.source.send_interval);
-    process.exit(); // Exit the Node.js process
-})();
+async function main() {
+    if (config.status_monitor_port !== null) {
+        startStatusMonitor(config.status_monitor_port);
+    }
 
-// add cron job for processLanguages()
-// const job = new CronJob(
-//     '0 * * * *', // cronTime
-//     async () => await processLanguages(), // onTick
-//     null, // onComplete
-//     true, // start
-//     'America/Los_Angeles' // timeZone
-// );
+    await processLanguages();
+}
+
+main().catch((error) => {
+    console.error(error);
+    process.exit(1);
+});

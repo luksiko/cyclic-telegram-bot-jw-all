@@ -1,50 +1,112 @@
 const admin = require('firebase-admin');
-require("dotenv").config();
-const serviceAccount = process.env;
+require('dotenv').config();
 
-admin.initializeApp({
-    credential: admin.credential.cert(JSON.parse(serviceAccount.MY_FIREBASE)),
-    databaseURL: `https://${serviceAccount.FIREBASE_PROJECT_ID}-default-rtdb.firebaseio.com/`,
-    authDomain: serviceAccount.FIREBASE_PROJECT_ID + ".firebaseapp.com",
-});
-
-class Firebase {
-    constructor(path) {
-        this.databasePath = admin.database().ref(path);
-        this.alreadyParsedPosts = [];
-        this.readDatabase();
+const normalizeStoredPosts = (value) => {
+    if (!value) {
+        return [];
     }
 
-    async getData() {
-        await this.databasePath.once('value').then(data => {
-            this.alreadyParsedPosts = JSON.parse(data.val());
-        });
+    if (Array.isArray(value)) {
+        return value.filter((item) => typeof item === 'string' && item.length > 0);
     }
 
-    readDatabase() {
-        if (!this.databasePath) {
-            console.log('Database path is not defined');
-            this.writeDatabase();
-        } else {
-            console.log('Database path is readDatabase getData');
-            this.getData();
+    if (typeof value === 'string') {
+        try {
+            const parsed = JSON.parse(value);
+            if (Array.isArray(parsed)) {
+                return parsed.filter((item) => typeof item === 'string' && item.length > 0);
+            }
+        } catch (error) {
+            return [];
         }
     }
 
-    writeDatabase() {
-        this.databasePath.set(JSON.stringify(this.alreadyParsedPosts));
+    return [];
+};
+
+const createAdminFromEnv = (adminInstance = admin) => {
+    if (adminInstance.apps && adminInstance.apps.length > 0) {
+        return adminInstance;
+    }
+
+    const rawFirebase = process.env.MY_FIREBASE;
+    const projectId = process.env.FIREBASE_PROJECT_ID;
+
+    if (!rawFirebase || !projectId) {
+        throw new Error('Missing FIREBASE_PROJECT_ID or MY_FIREBASE');
+    }
+
+    let serviceAccount;
+    try {
+        serviceAccount = JSON.parse(rawFirebase);
+    } catch (error) {
+        throw new Error('MY_FIREBASE must contain valid JSON');
+    }
+
+    adminInstance.initializeApp({
+        credential: adminInstance.credential.cert(serviceAccount),
+        databaseURL: `https://${projectId}-default-rtdb.firebaseio.com/`,
+        authDomain: `${projectId}.firebaseapp.com`,
+    });
+
+    return adminInstance;
+};
+
+class Firebase {
+    constructor(path, options = {}) {
+        this.databasePath = options.databasePath || null;
+        this.admin = options.admin || null;
+
+        if (!this.databasePath) {
+            this.admin = this.admin || createAdminFromEnv();
+            this.databasePath = this.admin.database().ref(path);
+        }
+
+        this.alreadyParsedPosts = [];
+        this.initialized = false;
+        this.initPromise = null;
+    }
+
+    async init() {
+        if (this.initialized) {
+            return this.alreadyParsedPosts;
+        }
+
+        if (!this.initPromise) {
+            this.initPromise = this.load();
+        }
+
+        return this.initPromise;
+    }
+
+    async load() {
+        const snapshot = await this.databasePath.once('value');
+        this.alreadyParsedPosts = normalizeStoredPosts(snapshot.val());
+        this.initialized = true;
+        return this.alreadyParsedPosts;
+    }
+
+    async getData() {
+        return this.init();
+    }
+
+    async writeDatabase() {
+        await this.init();
+        await this.databasePath.set(JSON.stringify(this.alreadyParsedPosts));
+        return this.alreadyParsedPosts;
     }
 
     isItemAlreadyParsed(guid) {
-        // console.log("isItemAlreadyParsed... " + this.alreadyParsedPosts.includes(guid));
         return this.alreadyParsedPosts.includes(guid);
     }
 
     addItem(guid) {
-        if (!this.alreadyParsedPosts.includes(guid)) {
+        if (!this.isItemAlreadyParsed(guid)) {
             this.alreadyParsedPosts.push(guid);
         }
     }
 }
 
 module.exports = Firebase;
+module.exports.normalizeStoredPosts = normalizeStoredPosts;
+module.exports.createAdminFromEnv = createAdminFromEnv;

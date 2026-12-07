@@ -1,74 +1,140 @@
 let Parser = require('rss-parser');
-const sanitizeHtml = require("sanitize-html");
 const Firebase = require("./firebase");
 const TelegramBot = require("node-telegram-bot-api");
-let parser = new Parser();
+
+const parser = new Parser();
 const config = require('./config.json');
+const SITE = config.source.site.jw;
 
-const SITE = config.source.site.jw;  // выберете сайт jw, isa4310, ps8318
+const clearForMarkdown = (text = '') => String(text)
+    .replace(/ \| /g, '\n')
+    .replace(/[_*[\]()~`>#\+\-=|{}.!]/g, '\\$&');
 
-const clearForMarkdown = (text) => text.replace(/ \| /g, '\n').replace(/[_*[\]()~`>#\+\-=|{}.!]/g, '\\$&');
-const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
-const sendUpdate = async function (item, config, bot, current_language) {
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-    let itemLink = 't.me/iv?url=' + item.link.slice(0, -1) + '%2F&rhash=' + SITE.hash;
-    // символ точки как скрытая ссылка
-    const markdownV2Message = `*${clearForMarkdown(item.title)}*\n[${current_language.open_article}](${clearForMarkdown(itemLink)})`; 
+const resolveTelegramCredentials = (currentLanguage) => {
+    const tokenEnv = currentLanguage.telegram.token_env;
+    const channelEnv = currentLanguage.telegram.channel_env;
+    const token = process.env[tokenEnv];
+    const channel = process.env[channelEnv];
 
-    const content = sanitizeHtml(item.content, {
-        allowedTags: ['b', 'i', 'strong', 'em', 'pre', 'code', 'a', 'img'],
-        allowedAttributes: {
-            a: ['href'],
-        },
-    });
+    if (!token) {
+        throw new Error(`Missing env var ${tokenEnv}`);
+    }
 
-    await bot.sendMessage(current_language.telegram.channel,
+    if (!channel) {
+        throw new Error(`Missing env var ${channelEnv}`);
+    }
+
+    const parsedChannel = Number(channel);
+    if (Number.isNaN(parsedChannel)) {
+        throw new Error(`${channelEnv} must be a number`);
+    }
+
+    return {
+        token,
+        channel: parsedChannel,
+    };
+};
+
+const buildFeedUrl = (site, currentLanguage, feedEnd) => {
+    return `${site.url}${currentLanguage.code}${currentLanguage.whats_new}${feedEnd}`;
+};
+
+const normalizeLink = (link = '') => String(link).replace(/\/$/, '');
+
+const getRateLimitRetryAfter = (error) => {
+    const response = error && error.response;
+    if (!response) {
+        return null;
+    }
+
+    const status = response.status ?? response.statusCode;
+    if (status !== 429) {
+        return null;
+    }
+
+    const headerRetry = response.headers && response.headers['retry-after'];
+    const bodyRetry = response.body && response.body.parameters && response.body.parameters.retry_after;
+    return Number(headerRetry ?? bodyRetry ?? 0);
+};
+
+const sendUpdate = async (item, bot, telegramChannel, currentLanguage, site) => {
+    const itemLink = 't.me/iv?url=' + normalizeLink(item.link) + '%2F&rhash=' + site.hash;
+    const markdownV2Message = `*${clearForMarkdown(item.title)}*\n[${currentLanguage.open_article}](${clearForMarkdown(itemLink)})`;
+
+    await bot.sendMessage(
+        telegramChannel,
         markdownV2Message,
         {
             parse_mode: "MarkdownV2",
             disable_web_page_preview: false,
         },
     );
-
 };
 
-exports.fetchFeed = async function (config, current_language, languageKey) {
+const fetchFeed = async function (config, currentLanguage, languageKey, deps = {}) {
+    const {
+        createBot = (token) => new TelegramBot(token, {polling: false}),
+        createDatabase = (path) => new Firebase(path),
+        parseFeed = (feedUrl) => parser.parseURL(feedUrl),
+        sleep = delay,
+        site = (config && config.source && config.source.site && config.source.site.jw) || SITE,
+        logger = console,
+    } = deps;
 
-    let bot = new TelegramBot(current_language.telegram.token, {polling: false});
-    let db = new Firebase('posts_' + languageKey);
+    const telegram = resolveTelegramCredentials(currentLanguage);
+    const bot = createBot(telegram.token);
+    const db = createDatabase('posts_' + languageKey);
 
     await db.getData();
-    await bot;
 
-    let feedURL = SITE.url + current_language.code + current_language.whats_new + config.source.feed_end;
-    let feed = await parser.parseURL(feedURL);
+    const feedURL = buildFeedUrl(site, currentLanguage, config.source.feed_end);
+    const feed = await parseFeed(feedURL);
 
-    for (const item of feed.items) {
-
-        if (!db.isItemAlreadyParsed(item.guid)) {
-
-            try {
-                console.log('Not parsed ' + item.title);
-                db.addItem(item.guid);
-                await sendUpdate(item, config, bot, current_language);
-            } catch (error) {
-                if (error.response && error.response.status === 429) {
-                    const retryAfter = error.response.headers['retry-after'];
-                    console.log(`Rate limited, retrying after ${retryAfter} seconds...`);
-                    await delay(retryAfter * 1000); // Convert seconds to milliseconds
-                    await sendUpdate(item, config, bot, current_language); // Retry the request
-                } else {
-                    console.error('Telegram API request failed:', error);
-                }
+    try {
+        for (const item of feed.items) {
+            if (db.isItemAlreadyParsed(item.guid)) {
+                logger.log('already parsed ' + item.title);
+                continue;
             }
 
-        } else {
-            // already parsed
-            console.log('already parsed ' + item.title);
+            try {
+                logger.log('Not parsed ' + item.title);
+                await sendUpdate(item, bot, telegram.channel, currentLanguage, site);
+                db.addItem(item.guid);
+            } catch (error) {
+                const retryAfter = getRateLimitRetryAfter(error);
+                if (retryAfter !== null) {
+                    logger.log(`Rate limited, retrying after ${retryAfter} seconds...`);
+                    if (retryAfter > 0) {
+                        await sleep(retryAfter * 1000);
+                    }
+                    try {
+                        await sendUpdate(item, bot, telegram.channel, currentLanguage, site);
+                        db.addItem(item.guid);
+                    } catch (retryError) {
+                        logger.error('Telegram API retry failed:', retryError);
+                    }
+                } else {
+                    logger.error('Telegram API request failed:', error);
+                }
+            }
         }
+    } finally {
+        await db.writeDatabase();
+        logger.log(new Date() + ' index_ writeDatabase');
     }
 
-    await db.writeDatabase();
-    await console.log(new Date() + ' index_ writeDatabase');
+    return {
+        feedURL,
+        publishedCount: db.alreadyParsedPosts.length,
+    };
+};
 
+module.exports = {
+    clearForMarkdown,
+    buildFeedUrl,
+    resolveTelegramCredentials,
+    fetchFeed,
 };
