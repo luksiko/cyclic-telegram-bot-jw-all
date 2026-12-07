@@ -1,4 +1,5 @@
-const admin = require('firebase-admin');
+const { initializeApp, getApps, cert } = require('firebase-admin/app');
+const { getDatabase } = require('firebase-admin/database');
 require('dotenv').config();
 
 const normalizeStoredPosts = (value) => {
@@ -24,9 +25,10 @@ const normalizeStoredPosts = (value) => {
     return [];
 };
 
-const createAdminFromEnv = (adminInstance = admin) => {
-    if (adminInstance.apps && adminInstance.apps.length > 0) {
-        return adminInstance;
+const createAdminFromEnv = (firebaseAppApi = { initializeApp, getApps, cert }) => {
+    const existingApps = firebaseAppApi.getApps();
+    if (existingApps.length > 0) {
+        return existingApps[0];
     }
 
     const rawFirebase = process.env.MY_FIREBASE;
@@ -43,23 +45,21 @@ const createAdminFromEnv = (adminInstance = admin) => {
         throw new Error('MY_FIREBASE must contain valid JSON');
     }
 
-    adminInstance.initializeApp({
-        credential: adminInstance.credential.cert(serviceAccount),
+    return firebaseAppApi.initializeApp({
+        credential: firebaseAppApi.cert(serviceAccount),
         databaseURL: `https://${projectId}-default-rtdb.firebaseio.com/`,
         authDomain: `${projectId}.firebaseapp.com`,
     });
-
-    return adminInstance;
 };
 
 class Firebase {
     constructor(path, options = {}) {
         this.databasePath = options.databasePath || null;
-        this.admin = options.admin || null;
+        this.app = options.app || null;
 
         if (!this.databasePath) {
-            this.admin = this.admin || createAdminFromEnv();
-            this.databasePath = this.admin.database().ref(path);
+            this.app = this.app || createAdminFromEnv();
+            this.databasePath = getDatabase(this.app).ref(path);
         }
 
         this.alreadyParsedPosts = [];

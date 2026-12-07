@@ -38,8 +38,9 @@ async function processLanguages() {
 }
 
 async function main() {
-    if (config.status_monitor_port !== null) {
-        startStatusMonitor(config.status_monitor_port);
+    const port = process.env.PORT || config.status_monitor_port;
+    if (port) {
+        startStatusMonitor(port);
     }
 
     await processLanguages();

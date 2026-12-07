@@ -230,3 +230,29 @@ test('fetchFeed handles statusCode 429 retry failure without losing prior writes
     assert.equal(writes.length, 1);
     assert.match(sends[0][1], /https:\/\/example\\\.com\/article%2F&rhash\\\=abc\//);
 });
+
+test('createAdminFromEnv initializes firebase-admin v14 modular app', () => {
+    const prevProjectId = process.env.FIREBASE_PROJECT_ID;
+    const prevFirebase = process.env.MY_FIREBASE;
+    process.env.FIREBASE_PROJECT_ID = 'demo-project';
+    process.env.MY_FIREBASE = JSON.stringify({ project_id: 'demo-project', client_email: 'a@b.c', private_key: 'k' });
+
+    const calls = [];
+    const fakeApp = { name: '[DEFAULT]' };
+    const result = Firebase.createAdminFromEnv({
+        getApps: () => [],
+        cert: (sa) => ({ cert: sa }),
+        initializeApp: (opts) => {
+            calls.push(opts);
+            return fakeApp;
+        },
+    });
+
+    process.env.FIREBASE_PROJECT_ID = prevProjectId;
+    process.env.MY_FIREBASE = prevFirebase;
+
+    assert.equal(result, fakeApp);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].databaseURL, 'https://demo-project-default-rtdb.firebaseio.com/');
+    assert.deepEqual(calls[0].credential, { cert: { project_id: 'demo-project', client_email: 'a@b.c', private_key: 'k' } });
+});
